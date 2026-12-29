@@ -56,4 +56,37 @@ describe("guide answers", () => {
   it("returns null for a question the guides do not cover", () => {
     expect(guideAnswer("How do I fix a tractor gearbox?")).toBeNull();
   });
+
+  it("returns null for app-meta and small-talk questions (no stray-word matches)", () => {
+    // Regression: "Bro what is this app" once matched the seasonal guide at
+    // 0.237 on the single shared word "this" and dumped a chunk fragment.
+    for (const q of ["Bro what is this app", "What is this app?", "what does this app do", "help", "Hi", "thanks"]) {
+      expect(guideAnswer(q), q).toBeNull();
+    }
+  });
+
+  it("returns null for off-topic questions", () => {
+    expect(guideAnswer("How do I bake bread?")).toBeNull();
+  });
+
+  it("composes answers from complete sentences only — never a mid-sentence fragment", () => {
+    const questions = [
+      "How do I check the water trough flow?",
+      "What are the warning signs of mastitis?",
+      "What is grass cover?",
+      "What is heat stress in cows?",
+      "Why do cows give more milk in spring?",
+    ];
+    for (const q of questions) {
+      const a = guideAnswer(q);
+      expect(a, q).not.toBeNull();
+      const body = a!.text.replace(/^From the guide: [^.]+\.\s*/, "");
+      expect(body.length, q).toBeGreaterThan(0);
+      // every sentence starts at a sentence boundary and ends at a full stop
+      for (const s of body.split(/(?<=[.!?])\s+/)) {
+        expect(s, `${q} -> ${s}`).toMatch(/^[A-Z0-9]/);
+        expect(s, `${q} -> ${s}`).toMatch(/[.!?]$/);
+      }
+    }
+  });
 });
