@@ -38,7 +38,10 @@ export interface GuideAnswer {
  * Function words carry no topic signal; dropping them keeps short,
  * plain-spoken questions ("How do I check the trough?") matched on the
  * words that matter (check, trough) instead of on "how" and "do".
- * Same list as the Python assistant's embeddings.tokenize.
+ * Starts from the Python assistant's embeddings.tokenize list and adds
+ * the demonstratives (this/that/these/those/there/here): leaving "this"
+ * in let a question like "what is this app" match guides on that one
+ * junk word alone, because it was the only token left in the query.
  */
 const STOPWORDS = new Set(
   (
@@ -46,7 +49,8 @@ const STOPWORDS = new Set(
     "i you he she it we they me him her us them my your his its our their " +
     "to of in on for with at by from and or but if then so can could should " +
     "would will shall may might be been being have has had not no about " +
-    "into over under after before out up down much many more most"
+    "into over under after before out up down much many more most " +
+    "this that these those there here"
   ).split(" "),
 );
 
@@ -184,37 +188,64 @@ function sentencesOf(text: string): string[] {
 }
 
 /** Below this cosine score, the guides probably don't cover the question. */
-export const GUIDE_MIN_SCORE = 0.12;
+export const GUIDE_MIN_SCORE = 0.19;
+
+/**
+ * A real sentence from a guide: starts at a sentence boundary and ends at
+ * a full stop. Chunk overlap tails start mid-sentence ("…s high in
+ * spring") and must never be served as the start of an answer.
+ */
+function isCompleteSentence(sentence: string): boolean {
+  return /^[A-Z0-9“"‘']/.test(sentence) && /[.!?]["'”’]?$/.test(sentence);
+}
 
 /**
  * Answer from the guides, or null when the guides don't cover the question.
- * The answer names its guide: "From the guide: Trough and water checks".
+ * The answer names its guide first: "From the guide: Trough and water
+ * checks. …" and is built only from complete sentences of that one guide.
+ *
+ * Two gates keep weak matches out:
+ *  - the top chunk must clear GUIDE_MIN_SCORE, and
+ *  - the question must share at least two real topic words with that
+ *    chunk. A single shared word — or matches built on function words —
+ *    never triggers a guide answer.
  */
 export function guideAnswer(question: string): GuideAnswer | null {
   const hits = retrieveGuides(question, 4);
   if (!hits.length || hits[0].score < GUIDE_MIN_SCORE) return null;
 
+  const top = hits[0].chunk;
   const qTokens = new Set(tokenize(question));
-  const scored: { score: number; sentence: string; hit: GuideHit }[] = [];
+  const topTokens = new Set(tokenize(top.text));
+  const chunkOverlap = [...qTokens].filter((t) => topTokens.has(t)).length;
+  if (chunkOverlap < 2) return null;
+
+  const scored: { score: number; sentence: string; chunkIndex: number; position: number }[] = [];
   for (const hit of hits) {
-    for (const sentence of sentencesOf(hit.chunk.text)) {
-      const overlap = [...qTokens].filter((t) => new Set(tokenize(sentence)).has(t)).length;
-      scored.push({ score: hit.score + 0.05 * overlap, sentence, hit });
-    }
+    if (hit.chunk.file !== top.file) continue;
+    sentencesOf(hit.chunk.text).forEach((sentence, position) => {
+      if (!isCompleteSentence(sentence)) return;
+      const sTokens = new Set(tokenize(sentence));
+      const overlap = [...qTokens].filter((t) => sTokens.has(t)).length;
+      scored.push({ score: hit.score + 0.05 * overlap, sentence, chunkIndex: hit.chunk.index, position });
+    });
   }
   scored.sort((a, b) => b.score - a.score);
 
-  const picked: string[] = [];
+  const picked: typeof scored = [];
+  let chars = 0;
   for (const item of scored) {
-    if (picked.includes(item.sentence)) continue;
-    picked.push(item.sentence);
+    if (picked.some((p) => p.sentence === item.sentence)) continue;
     if (picked.length >= 4) break;
+    if (picked.length > 0 && chars + item.sentence.length > 560) continue;
+    picked.push(item);
+    chars += item.sentence.length;
   }
   if (!picked.length) return null;
+  picked.sort((a, b) => a.chunkIndex - b.chunkIndex || a.position - b.position);
 
-  const top = hits[0].chunk;
   return {
-    text: `${picked.join(" ")}\nFrom the guide: ${top.title}.`,
+    text: `From the guide: ${top.title}. ${picked.map((p) => p.sentence).join(" ")}`,
     file: top.file,
     title: top.title,
     score: hits[0].score,
