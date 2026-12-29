@@ -2,10 +2,11 @@
  * assistant.ts — the AI Farm Assistant's answer engine.
  *
  * It is a deterministic evidence engine, not a guessing machine (report
- * section 10): every answer is computed from the farm's data by the functions
- * in calculations.ts. It never invents a number, never claims a proven cause,
- * and when it doesn't understand, it says so and offers the questions it can
- * answer.
+ * section 10): farm answers are computed from the farm's data by the
+ * functions in calculations.ts, guide answers are quoted from the farm
+ * guides by rag.ts, and questions about the app itself get a plain intro.
+ * It never invents a number, never claims a proven cause, and when it
+ * doesn't understand, it says so and offers the questions it can answer.
  */
 
 import {
@@ -191,6 +192,65 @@ const FALLBACK =
   SUGGESTED_QUESTIONS.map((q) => `“${q}”`).join(", ") +
   ".";
 
+/**
+ * Questions about the app itself. These are answered before anything
+ * else: a farmer asking "what is this app" wants to know what the app
+ * is — not a chunk of a farm guide that happens to share a word.
+ */
+const APP_META_PATTERNS = [
+  "this app",
+  "the app",
+  "what is this",
+  "what's this",
+  "what can you do",
+  "what do you do",
+  "who made",
+  "who built",
+  "who created",
+  "who are you",
+  "what are you",
+  "your name",
+  "help",
+];
+
+const APP_INTRO =
+  `This is the Farm Leak Detector — a demo app for Willow Creek Farm, a sample dairy farm with ${FARM.cows} cows. ` +
+  `All the records in it are sample data, made up to show how the app works. ` +
+  `Each day it checks the milk the herd made against the milk that was expected. When milk keeps coming up short after one paddock, ` +
+  `it flags that paddock as a possible leak — right now that is P12 — and works out how much money was lost. ` +
+  `It also keeps an eye on the grass bank: how much feed is left, and how many days before it runs out. ` +
+  `You can ask me about the farm's numbers — “Why did my milk drop?”, “How much money have I lost?”, “How much feed is left?” — ` +
+  `or ask me to look in the farm guides, like “How do I check the water trough?” or “What are the signs of mastitis?”.`;
+
+function isAppMeta(q: string): boolean {
+  return APP_META_PATTERNS.some((p) => q.includes(p));
+}
+
+/**
+ * Greetings and small talk. The whole message must be small-talk words
+ * only — matching substrings made "hi" fire inside "this" and "which",
+ * which is how "Bro what is this app" once got greeted instead of
+ * answered. A real question mixed in is never treated as small talk.
+ */
+const SMALL_TALK_WORDS = new Set([
+  "hi", "hello", "hey", "kia", "ora", "gidday", "yo", "bro", "mate",
+  "thanks", "thank", "you", "ok", "okay", "cool", "awesome", "great",
+  "good", "morning", "afternoon", "evening", "bye", "cheers", "sweet",
+]);
+
+function isSmallTalk(q: string): boolean {
+  const words = q.replace(/[^a-z\s]/g, " ").split(/\s+/).filter(Boolean);
+  return words.length >= 1 && words.length <= 5 && words.every((w) => SMALL_TALK_WORDS.has(w));
+}
+
+function greetingAnswer(): string {
+  return (
+    `Kia ora! I look at your farm's records — milk, paddocks, grass and weather — and answer in plain words. ` +
+    `I can also look things up in the farm guides, like how to check a trough. ` +
+    `The big thing right now: milk keeps dropping after grazing P12. Ask me one of these: ${SUGGESTED_QUESTIONS.map((q) => `“${q}”`).join(", ")}.`
+  );
+}
+
 /** Questions that ask "how do I / what is" are guide questions first. */
 const GUIDE_TRIGGERS = ["how do i", "how to", "what is", "what are", "tell me about", "signs of"];
 
@@ -201,14 +261,6 @@ interface Intent {
 }
 
 const INTENTS: Intent[] = [
-  {
-    intent: "greeting",
-    patterns: ["hello", "hi", "hey", "kia ora", "morning"],
-    answer: () =>
-      `Kia ora! I look at your farm's records — milk, paddocks, grass and weather — and answer in plain words. ` +
-      `I can also look things up in the farm guides, like how to check a trough. ` +
-      `The big thing right now: milk keeps dropping after grazing P12. Ask me one of these: ${SUGGESTED_QUESTIONS.map((q) => `“${q}”`).join(", ")}.`,
-  },
   {
     intent: "why-milk-drop",
     patterns: ["why", "drop", "dropped", "less milk", "milk down", "fell", "lower"],
@@ -257,12 +309,27 @@ const INTENTS: Intent[] = [
 ];
 
 /**
- * Answer a farmer's question from the data. Deterministic: the same question
- * always gets the same answer, and every number in it is computed, never made up.
+ * Answer a farmer's question. Deterministic: the same question always gets
+ * the same answer, and every number in it is computed, never made up.
+ *
+ * Order matters:
+ *  1. Questions about the app itself ("what is this app", "help") get the
+ *     app intro — never a guide chunk that shares a stray word.
+ *  2. Pure greetings/small talk get a friendly reply.
+ *  3. "How do I / what is…" questions try the guides first — but the
+ *     guides only answer when the match is genuinely strong (see rag.ts).
+ *  4. Farm-data intents, scored by key words. A strong match (2+ words)
+ *     wins outright; a weak one (1 word) must first beat a confident
+ *     guide answer, so "Why do cows give more milk in spring?" reaches
+ *     the seasonal guide instead of the milk-drop numbers.
+ *  5. Anything left gets the honest fallback.
  */
 export function askAssistant(question: string): AssistantAnswer {
   const q = question.toLowerCase().trim();
   if (!q) return { intent: "fallback", text: FALLBACK };
+
+  if (isAppMeta(q)) return { intent: "about-app", text: APP_INTRO };
+  if (isSmallTalk(q)) return { intent: "greeting", text: greetingAnswer() };
 
   // Guide questions first: "How do I check the trough?" is a guide lookup,
   // answered word-for-word from the guides with the guide named.
@@ -281,18 +348,18 @@ export function askAssistant(question: string): AssistantAnswer {
       best = intent;
     }
   }
-  if (!best) {
-    // No farm-numbers answer matched — try the guides before giving up.
-    const guide = guideAnswer(question);
-    if (guide) return { intent: "guide", text: guide.text };
-    return { intent: "fallback", text: FALLBACK };
-  }
-  return { intent: best.intent, text: best.answer() };
+  if (best && bestScore >= 2) return { intent: best.intent, text: best.answer() };
+
+  // No strong farm-numbers answer — try the guides before giving up.
+  const guide = guideAnswer(question);
+  if (guide) return { intent: "guide", text: guide.text };
+  if (best) return { intent: best.intent, text: best.answer() };
+  return { intent: "fallback", text: FALLBACK };
 }
 
 /** The opening message when the chat first loads. */
 export function assistantGreeting(): string {
-  return INTENTS[0].answer();
+  return greetingAnswer();
 }
 
 export type { DayRecord };
