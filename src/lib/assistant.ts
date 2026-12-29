@@ -7,9 +7,20 @@
  * guides by rag.ts, and questions about the app itself get a plain intro.
  * It never invents a number, never claims a proven cause, and when it
  * doesn't understand, it says so and offers the questions it can answer.
+ *
+ * Routing principle (the rule every answer obeys):
+ *  1. Questions about HIS farm — his cows, his milk, his money, his
+ *     paddocks — are answered FIRST from his numbers, in plain words.
+ *     A guide passage is never the answer to a numbers question.
+ *  2. The guides are only for general know-how: "how do I…", "what is…",
+ *     "what are the signs of…" — questions with no link to his records.
+ *  3. Farmers phrase things their own way, so every farm intent carries
+ *     a wide net of synonyms and paraphrases, not just the wording of
+ *     the suggested questions.
  */
 
 import {
+  FEED_KG_PER_COW_PER_DAY,
   daysOfFeedLeft,
   feedDemandKg,
   feedGrowthKg,
@@ -23,7 +34,7 @@ import {
   compareMonths,
   type DayRecord,
 } from "./calculations";
-import { DAYS, FARM, LATEST_DAY, daysByMonth } from "@/data/mockFarm";
+import { DAYS, FARM, LATEST_DAY, PADDOCKS, daysByMonth } from "@/data/mockFarm";
 import { guideAnswer } from "./rag";
 
 export interface AssistantAnswer {
@@ -108,6 +119,25 @@ function answerProblemPaddock(): string {
   );
 }
 
+function answerFeedEaten(): string {
+  const demand = feedDemandKg(FARM.cows);
+  const growth = feedGrowthKg(LATEST_DAY.growthKgHaDay, FARM.areaHa);
+  const supplement = LATEST_DAY.supplementKgPerCow * FARM.cows;
+  const fromBank = demand - supplement - growth;
+  let text =
+    `Your ${FARM.cows} cows eat about ${formatNumber(demand)} kg of feed every day — ` +
+    `${FEED_KG_PER_COW_PER_DAY} kg for each cow (dry feed — the food part of the grass and feed, with the water taken out). ` +
+    `On the latest day in your records (${LATEST_DAY.label}), the grass grew about ${formatNumber(growth)} kg across the farm`;
+  if (supplement > 0) {
+    text += ` and you fed out ${formatNumber(supplement)} kg of bought-in feed`;
+  }
+  text +=
+    fromBank > 0
+      ? `, so the herd ate about ${formatNumber(fromBank)} kg more than came in — the grass bank went down by about that much.`
+      : ` — that is more than the herd ate, so the grass bank held up fine.`;
+  return text;
+}
+
 function answerFeedLeft(): string {
   const demand = feedDemandKg(FARM.cows);
   const growth = feedGrowthKg(LATEST_DAY.growthKgHaDay, FARM.areaHa);
@@ -131,6 +161,21 @@ function answerFeedRunOut(): string {
     `About ${days} days — roughly ${Math.floor(days / 7)} weeks — before the grass bank runs down to the level cows can't graze below, ` +
     `if growth and weather stay like today. Hot, dry weather would make it sooner; good rain would push it out. ` +
     `That is the window for deciding about bought-in feed.`
+  );
+}
+
+function answerWaterCheck(q: string): string {
+  // If he named a paddock ("p12 water ok or not"), talk about that one.
+  const named = q.match(/\bp\s?(\d{1,2})\b/);
+  const namedPaddock = named ? PADDOCKS.find((p) => p.id === `P${named[1]}`) : undefined;
+  const leak = findLeak(DAYS, FARM.cows);
+  const paddockId = namedPaddock?.id ?? leak?.summary.paddockId ?? LATEST_DAY.paddockId;
+  return (
+    `Your records don't measure trough water, so I can't give you a water number for ${paddockId} — there is no sensor and no reading. ` +
+    `What I can tell you: water is one of the first things to check in ${paddockId}. ` +
+    `The check is simple — watch the trough while the herd is drinking. The water level should bounce back fast once the rush eases. ` +
+    `If the trough sits low for a long time, the flow is too slow for the mob: a long thin pipe, a partly blocked valve, or a ballcock set too low can all do that. ` +
+    `Time the refill after the herd drinks it down — that tells you more than guessing.`
   );
 }
 
@@ -163,14 +208,15 @@ function answerMonthCompare(): string {
   );
 }
 
-function answerRain(): string {
+function answerWeather(): string {
   const last30 = DAYS.slice(-30);
   const total = last30.reduce((s, d) => s + d.rainMm, 0);
   const wetDays = last30.filter((d) => d.rainMm > 0).length;
   const last7 = DAYS.slice(-7).reduce((s, d) => s + d.rainMm, 0);
   return (
     `In the last 30 days the farm recorded ${Math.round(total)} mm of rain across ${wetDays} wet days. ` +
-    `The last 7 days brought ${Math.round(last7)} mm. Rain is a big reason grass growth speeds up or slows down.`
+    `The last 7 days brought ${Math.round(last7)} mm. Rain is a big reason grass growth speeds up or slows down. ` +
+    `The latest day's top temperature was ${Math.round(LATEST_DAY.tempMaxC)}°C.`
   );
 }
 
@@ -251,109 +297,272 @@ function greetingAnswer(): string {
   );
 }
 
-/** Questions that ask "how do I / what is" are guide questions first. */
-const GUIDE_TRIGGERS = ["how do i", "how to", "what is", "what are", "tell me about", "signs of"];
+/* ------------------------------------------------------------------ */
+/* Routing                                                             */
+/*                                                                     */
+/* Matching is done on whole words and phrases, never substrings —     */
+/* substring matching is what let "hi" hide inside "this" and let a    */
+/* single stray word drag a guide into a numbers question.             */
+/* ------------------------------------------------------------------ */
 
-interface Intent {
-  intent: string;
-  patterns: string[];
-  answer: () => string;
+/** Lowercase, punctuation to spaces, single-spaced. "$" survives (money). */
+function normalize(question: string): string {
+  return question
+    .toLowerCase()
+    .replace(/[^a-z0-9$\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-const INTENTS: Intent[] = [
+/** Whole-word / whole-phrase test against a normalized question. */
+function hasPhrase(q: string, phrase: string): boolean {
+  return ` ${q} `.includes(` ${phrase} `);
+}
+
+function anyPhrase(q: string, phrases: string[]): boolean {
+  return phrases.some((p) => hasPhrase(q, p));
+}
+
+/**
+ * Signals that a question is about HIS farm and HIS records — "my",
+ * "did", a paddock name, a time word. A general-knowledge question
+ * ("what is a grass bank?") has none of these; "how much did my cows
+ * eat" is full of them.
+ */
+const FARM_SIGNAL_WORDS = ["my", "did", "we", "our"];
+const FARM_SIGNAL_PHRASES = [
+  "today", "yesterday", "this week", "this month", "last month",
+  "the herd", "the farm", "on the farm",
+];
+
+function hasFarmSignal(q: string): boolean {
+  if (anyPhrase(q, FARM_SIGNAL_WORDS) || anyPhrase(q, FARM_SIGNAL_PHRASES)) return true;
+  return /\bp\s?\d{1,2}\b/.test(q); // a paddock name, e.g. "p12"
+}
+
+/**
+ * Phrasings that mark a general know-how question. Combined with "no
+ * farm signal", these try the guides before the farm numbers.
+ */
+const GENERAL_PHRASES = [
+  "what is", "what are", "what does", "what s", "how do i", "how to",
+  "tell me about", "explain", "signs of", "why do cows", "why does",
+  "meaning of",
+];
+
+interface DataIntent {
+  intent: string;
+  /** Synonym groups: the intent scores one point per group it matches. */
+  groups: string[][];
+  /** Full phrases that make the intent a strong match on their own. */
+  phrases?: string[];
+  /** Groups that must match before this intent may answer. */
+  minGroups: number;
+  answer: (q: string) => string;
+}
+
+/**
+ * Farm-data intents, in tie-break order (most specific first). Each one
+ * carries the many ways a farmer might actually ask — eat/ate/intake,
+ * losing/cost me, finish/run out — because nobody phrases a question
+ * exactly like the suggestion chips.
+ */
+const DATA_INTENTS: DataIntent[] = [
   {
-    intent: "why-milk-drop",
-    patterns: ["why", "drop", "dropped", "less milk", "milk down", "fell", "lower"],
-    answer: answerWhyMilkDrop,
+    intent: "feed-run-out",
+    groups: [
+      ["run out", "runs out", "running out", "runout", "finish", "finishes", "finished",
+       "last", "how long", "how many days", "days left", "days of feed", "until", "gone", "empty"],
+      ["feed", "grass", "bank", "cover"],
+    ],
+    minGroups: 2,
+    answer: () => answerFeedRunOut(),
+  },
+  {
+    intent: "feed-eaten",
+    groups: [
+      ["eat", "ate", "eaten", "eating", "eats", "consume", "consumed", "consuming",
+       "intake", "need", "needs", "needed", "require", "requires"],
+      ["cow", "cows", "herd", "feed", "food", "grass"],
+    ],
+    phrases: ["feed intake"],
+    minGroups: 2,
+    answer: () => answerFeedEaten(),
   },
   {
     intent: "money-lost",
-    patterns: ["money", "lost", "lose", "loss", "$", "cost", "dollar"],
-    answer: answerMoneyLost,
+    groups: [
+      ["money", "$", "dollar", "dollars", "cost", "costs", "costing", "pay", "paid",
+       "earn", "earns", "worth", "price", "bucks"],
+      ["lost", "lose", "losing", "loss", "losses", "missing", "gone", "down",
+       "short", "leak", "leaks", "leaking"],
+    ],
+    phrases: ["cost me", "losing money"],
+    minGroups: 2,
+    answer: () => answerMoneyLost(),
+  },
+  {
+    intent: "why-milk-drop",
+    groups: [
+      ["milk"],
+      ["drop", "dropped", "dropping", "down", "less", "low", "lower", "fell", "fall",
+       "falling", "short", "lost", "not giving", "giving less", "gone down", "under"],
+    ],
+    phrases: ["less milk", "low milk", "milk down", "milk drop", "not giving milk"],
+    minGroups: 2,
+    answer: () => answerWhyMilkDrop(),
   },
   {
     intent: "problem-paddock",
-    patterns: ["which paddock", "paddock", "problem", "bad paddock", "where"],
-    answer: answerProblemPaddock,
-  },
-  {
-    intent: "feed-run-out",
-    patterns: ["run out", "runs out", "when will", "how long", "last"],
-    answer: answerFeedRunOut,
+    groups: [
+      ["paddock", "paddocks", "field", "fields", "block", "blocks"],
+      ["problem", "bad", "worst", "trouble", "wrong", "issue", "issues",
+       "leak", "leaking", "suspect"],
+    ],
+    minGroups: 2,
+    answer: () => answerProblemPaddock(),
   },
   {
     intent: "feed-left",
-    patterns: ["feed", "grass", "cover", "left"],
-    answer: answerFeedLeft,
+    groups: [
+      ["left", "remaining", "remains", "have", "got", "bank", "cover", "how much",
+       "stored", "store", "supply", "sitting"],
+      ["feed", "grass"],
+    ],
+    minGroups: 2,
+    answer: () => answerFeedLeft(),
+  },
+  {
+    intent: "water-check",
+    groups: [
+      ["water", "trough", "troughs", "drink", "drinking", "tank", "flow"],
+      ["ok", "okay", "fine", "good", "enough", "check", "problem", "right",
+       "or not", "working", "slow"],
+    ],
+    minGroups: 2,
+    answer: (q) => answerWaterCheck(q),
   },
   {
     intent: "check-first",
-    patterns: ["check", "first", "should i do", "what do", "advice", "next"],
-    answer: answerCheckFirst,
+    groups: [
+      ["check", "look", "start", "inspect", "do"],
+      ["first", "next", "should", "advice", "start"],
+    ],
+    phrases: [
+      "what should i do", "what do i do", "where do i start", "where should i start",
+      "what should i check", "what do i check", "check first", "what next", "look at first",
+    ],
+    minGroups: 2,
+    answer: () => answerCheckFirst(),
   },
   {
     intent: "month-compare",
-    patterns: ["month", "compare", "vs", "versus", "last month", "better", "worse"],
-    answer: answerMonthCompare,
+    groups: [
+      ["month", "monthly", "december", "november", "october", "this month", "last month"],
+      ["vs", "versus", "compare", "compared", "comparing", "better", "worse",
+       "than", "different", "difference"],
+    ],
+    minGroups: 2,
+    answer: () => answerMonthCompare(),
   },
   {
-    intent: "rain",
-    patterns: ["rain", "weather", "wet", "dry", "hot", "temperature"],
-    answer: answerRain,
+    intent: "weather",
+    groups: [
+      ["rain", "rained", "raining", "rainfall", "wet", "shower", "showers", "mm"],
+      ["weather", "hot", "cold", "temperature", "temp", "dry", "sunny", "warm",
+       "humid", "wind", "forecast", "heat"],
+    ],
+    minGroups: 1,
+    answer: () => answerWeather(),
   },
   {
     intent: "today",
-    patterns: ["today", "latest", "yesterday", "now"],
-    answer: answerToday,
+    groups: [["today", "latest", "yesterday", "this morning", "now", "last day"]],
+    minGroups: 1,
+    answer: () => answerToday(),
   },
 ];
 
+function scoreIntent(q: string, intent: DataIntent): number {
+  const groupsMatched = intent.groups.filter((group) => anyPhrase(q, group)).length;
+  if (groupsMatched === 0) return 0;
+  return groupsMatched + (intent.phrases && anyPhrase(q, intent.phrases) ? 2 : 0);
+}
+
 /**
- * Answer a farmer's question. Deterministic: the same question always gets
- * the same answer, and every number in it is computed, never made up.
- *
- * Order matters:
- *  1. Questions about the app itself ("what is this app", "help") get the
- *     app intro — never a guide chunk that shares a stray word.
- *  2. Pure greetings/small talk get a friendly reply.
- *  3. "How do I / what is…" questions try the guides first — but the
- *     guides only answer when the match is genuinely strong (see rag.ts).
- *  4. Farm-data intents, scored by key words. A strong match (2+ words)
- *     wins outright; a weak one (1 word) must first beat a confident
- *     guide answer, so "Why do cows give more milk in spring?" reaches
- *     the seasonal guide instead of the milk-drop numbers.
- *  5. Anything left gets the honest fallback.
+ * The best farm-data answer for a question, or null. With `weak` set,
+ * any intent that matched at all counts (used only when the question
+ * also carries a his-farm signal — see askAssistant).
  */
-export function askAssistant(question: string): AssistantAnswer {
-  const q = question.toLowerCase().trim();
-  if (!q) return { intent: "fallback", text: FALLBACK };
-
-  if (isAppMeta(q)) return { intent: "about-app", text: APP_INTRO };
-  if (isSmallTalk(q)) return { intent: "greeting", text: greetingAnswer() };
-
-  // Guide questions first: "How do I check the trough?" is a guide lookup,
-  // answered word-for-word from the guides with the guide named.
-  if (GUIDE_TRIGGERS.some((t) => q.includes(t))) {
-    const guide = guideAnswer(question);
-    if (guide) return { intent: "guide", text: guide.text };
-  }
-
-  // Score intents by how many of their key words appear; most specific wins.
-  let best: Intent | null = null;
+function bestDataIntent(q: string, weak = false): DataIntent | null {
+  let best: DataIntent | null = null;
   let bestScore = 0;
-  for (const intent of INTENTS) {
-    const score = intent.patterns.filter((p) => q.includes(p)).length;
-    if (score > bestScore) {
+  for (const intent of DATA_INTENTS) {
+    const score = scoreIntent(q, intent);
+    const eligible = weak ? score >= 1 : score >= intent.minGroups;
+    if (eligible && score > bestScore) {
       bestScore = score;
       best = intent;
     }
   }
-  if (best && bestScore >= 2) return { intent: best.intent, text: best.answer() };
+  return best;
+}
 
-  // No strong farm-numbers answer — try the guides before giving up.
+const TREATMENT_WORDS = ["treat", "treatment", "cure", "medicine", "drug", "drugs", "antibiotic", "antibiotics"];
+
+/**
+ * Answer a farmer's question. Deterministic: the same question always
+ * gets the same answer, and every number in it is computed, never made
+ * up. Order:
+ *  1. Questions about the app itself get the app intro.
+ *  2. Pure greetings get a friendly reply.
+ *  3. Mastitis always goes to the signs-only guide — and a treatment
+ *     question gets the vet framing up front, never treatment advice.
+ *  4. General know-how phrasing with no link to his farm tries the
+ *     guides ("what is a grass bank?").
+ *  5. His-farm questions are answered from his numbers — this is the
+ *     step "How much did my cows eat" used to miss, falling through to
+ *     a guide passage about feed maths instead of the 5,600 kg answer.
+ *  6. Any remaining guide match, then a weak farm match backed by a
+ *     his-farm signal, then the honest fallback.
+ */
+export function askAssistant(question: string): AssistantAnswer {
+  const raw = question.toLowerCase().trim();
+  if (!raw) return { intent: "fallback", text: FALLBACK };
+  const q = normalize(question);
+
+  if (isAppMeta(raw)) return { intent: "about-app", text: APP_INTRO };
+  if (isSmallTalk(raw)) return { intent: "greeting", text: greetingAnswer() };
+
+  if (hasPhrase(q, "mastitis")) {
+    const guide = guideAnswer(question);
+    if (guide) {
+      const wantsTreatment = anyPhrase(q, TREATMENT_WORDS);
+      return {
+        intent: "guide",
+        text: wantsTreatment
+          ? `Treatment is a job for your vet — the guides don't cover it, and the wrong treatment can keep bad milk going into the vat. Here are the warning signs to watch for. ${guide.text}`
+          : guide.text,
+      };
+    }
+  }
+
+  const farmSignal = hasFarmSignal(q);
+  const general = anyPhrase(q, GENERAL_PHRASES);
+  if (general && !farmSignal) {
+    const guide = guideAnswer(question);
+    if (guide) return { intent: "guide", text: guide.text };
+  }
+
+  const data = bestDataIntent(q);
+  if (data) return { intent: data.intent, text: data.answer(q) };
+
   const guide = guideAnswer(question);
   if (guide) return { intent: "guide", text: guide.text };
-  if (best) return { intent: best.intent, text: best.answer() };
+
+  const weak = bestDataIntent(q, true);
+  if (weak && farmSignal) return { intent: weak.intent, text: weak.answer(q) };
+
   return { intent: "fallback", text: FALLBACK };
 }
 
