@@ -75,6 +75,42 @@ describe("assistant answers are grounded in the data", () => {
     expect(a.text.toLowerCase()).toContain("vet");
   });
 
+  it("answers a question about the app with the app intro, not a guide chunk", () => {
+    const a = askAssistant("Bro what is this app");
+    expect(a.intent).toBe("about-app");
+    expect(a.text).toContain("Farm Leak Detector");
+    expect(a.text).toContain("Willow Creek Farm");
+    expect(a.text).toContain("sample data");
+    expect(a.text).not.toContain("From the guide");
+  });
+
+  it("answers other app-meta questions with the intro too", () => {
+    for (const q of ["What is this app?", "What does this app do?", "help", "What can you do?"]) {
+      expect(askAssistant(q).intent, q).toBe("about-app");
+    }
+  });
+
+  it("greets pure small talk without swallowing real questions", () => {
+    for (const q of ["Hi", "Bro", "thanks", "Kia ora", "Good morning"]) {
+      expect(askAssistant(q).intent, q).toBe("greeting");
+    }
+    // "hi" hiding inside other words must not trigger the greeting
+    expect(askAssistant("Which paddock is the problem?").intent).toBe("problem-paddock");
+    expect(askAssistant("Bro what is this app").intent).toBe("about-app");
+  });
+
+  it("falls back honestly on off-topic questions", () => {
+    const a = askAssistant("How do I bake bread?");
+    expect(a.intent).toBe("fallback");
+    expect(a.text).toContain("don't have that in the guides yet");
+  });
+
+  it("answers a seasonal guide question from the guide, not the milk-drop numbers", () => {
+    const a = askAssistant("Why do cows give more milk in spring?");
+    expect(a.intent).toBe("guide");
+    expect(a.text).toContain("From the guide: Seasonal calving basics.");
+  });
+
   it("can answer every suggested question (no fallbacks)", () => {
     for (const q of SUGGESTED_QUESTIONS) {
       expect(askAssistant(q).intent, q).not.toBe("fallback");
